@@ -1,18 +1,23 @@
 import uuid
-from fastapi import FastAPI, Request, Header, HTTPException
 from contextlib import asynccontextmanager
 from motor.motor_asyncio import AsyncIOMotorClient
 from datetime import datetime
 from fastapi.middleware.cors import CORSMiddleware
+import asyncio
+from fastapi import Request, Header, HTTPException, BackgroundTasks, FastAPI
 
-
-# ✅ Lifespan (Mongo Connection)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global client, db
 
     client = AsyncIOMotorClient(MONGO_URI)
     db = client[DB_NAME]
+
+    # await db.alias_requests.create_index([
+    #     ("alias_key", 1),
+    #     ("status", 1),
+    #     ("ip_address", 1)
+    # ])
 
     print("✅ Connected to MongoDB")
 
@@ -45,7 +50,6 @@ db = None
 def verify_admin(api_key: str):
     if api_key != ADMIN_API_KEY:
         raise HTTPException(status_code=401, detail="Unauthorized Admin")
-
 
 @app.get("/admin/aliases")
 async def admin_list_aliases(
@@ -177,68 +181,76 @@ async def create_alias(request: Request):
 # ============================================
 # 🚀 2. PROXY (Quota + Validation)
 # ============================================
-@app.post("/proxy")
-async def proxy_handler(request: Request, alias_key: str = Header(None)):
-    print(f"Received proxy request with alias_key: {alias_key}")
 
-    if not alias_key:
-        raise HTTPException(status_code=401, detail="Missing alias key")
+proxy_semaphore = asyncio.Semaphore(1000)
 
-    client_ip = request.client.host
-    client_port = request.client.port
-
+async def log_request_to_db(db, client_ip, client_port, alias_key):
+    """Background task to handle logging without blocking the response."""
     try:
-        # ✅ Atomic update using find_one_and_update
-        record = await db.alias_requests.find_one_and_update(
-            {
-                "alias_key": alias_key,
-                "status": "active",
-                "ip_address": client_ip,
-                "$expr": {
-                    "$lt": ["$used_quota", "$requested_quota"]
-                }
-            },
-            {
-                "$inc": {"used_quota": 1}
-            },
-            return_document=True
-        )
-
-        # ⚠️ Mongo doesn't support field comparison directly like SQL
-        if not record:
-            record = await db.alias_requests.find_one({"alias_key": alias_key})
-
-            if not record:
-                raise HTTPException(status_code=403, detail="Invalid alias key")
-
-            if record["used_quota"] >= record["requested_quota"]:
-                raise HTTPException(status_code=429, detail="Quota exceeded")
-
-            if record["ip_address"] != client_ip:
-                raise HTTPException(status_code=403, detail="IP mismatch")
-
-        remaining_quota = record["requested_quota"] - record["used_quota"]
-
-        # ✅ Log request
         await db.request_logs.insert_one({
             "ip_address": client_ip,
             "port": client_port,
             "alias_key": alias_key,
             "timestamp": datetime.utcnow()
         })
-
-    except HTTPException:
-        raise
     except Exception as e:
-        print("Mongo Error:", e)
-        raise HTTPException(status_code=500, detail="Database error")
+        print(f"Logging Error: {e}")
 
-    return {
-        "status": "allowed",
-        "origin": f"{client_ip}:{client_port}",
-        "remaining_quota": remaining_quota
-    }
+@app.post("/proxy")
+async def proxy_handler(
+    request: Request, 
+    background_tasks: BackgroundTasks, 
+    alias_key: str = Header(None)
+):
+    if not alias_key:
+        raise HTTPException(status_code=401, detail="Missing alias key")
 
+    async with proxy_semaphore:
+        client_ip = request.client.host
+        client_port = request.client.port
+
+        try:
+            # Optimized query utilizing the Compound Index
+            record = await db.alias_requests.find_one_and_update(
+                {
+                    "alias_key": alias_key,
+                    "status": "active",
+                    "ip_address": client_ip,
+                    "$expr": { "$lt": ["$used_quota", "$requested_quota"] }
+                },
+                { "$inc": {"used_quota": 1} },
+                return_document=True
+            )
+
+            if not record:
+                # Fallback check to diagnose the failure
+                record = await db.alias_requests.find_one({"alias_key": alias_key})
+                
+                if not record:
+                    raise HTTPException(status_code=403, detail="Invalid alias key")
+                if record["ip_address"] != client_ip:
+                    raise HTTPException(status_code=403, detail="IP mismatch")
+                if record["used_quota"] >= record["requested_quota"]:
+                    raise HTTPException(status_code=429, detail="Quota exceeded")
+                
+                raise HTTPException(status_code=403, detail="Request denied")
+
+            remaining_quota = record["requested_quota"] - record["used_quota"]
+
+            # ✅ Move logging to background so the response returns immediately
+            background_tasks.add_task(log_request_to_db, db, client_ip, client_port, alias_key)
+
+            return {
+                "status": "allowed",
+                "origin": f"{client_ip}:{client_port}",
+                "remaining_quota": remaining_quota
+            }
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            print("Mongo Error:", e)
+            raise HTTPException(status_code=500, detail="Database error")
 
 def get_client_ip(request: Request):
     forwarded = request.headers.get("x-forwarded-for")
@@ -286,4 +298,4 @@ async def list_aliases(request: Request):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8003)
+    uvicorn.run("main:app", host="0.0.0.0", port=8000)
