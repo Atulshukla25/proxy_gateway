@@ -10,16 +10,20 @@ const useAliasStore = create((set, get) => ({
   error: null,
 
   // 1. Fetch all aliases
-  fetchAliases: async () => {
+  fetchAliases: async (page=1 , limit=10) => {
     set({ isLoading: true, error: null });
     try {
       // Replace with your actual FastAPI URL
-      const response = await axios.get(API+"/alias/list");
+      const response = await axios.get(API+"/alias/list", {
+        params: {page, limit}
+      });
       
       set({ 
         aliases: response.data.data, 
         total: response.data.total,
-        isLoading: false 
+        isLoading: false,
+        page: response.data.page,
+        limit: response.data.limit
       });
     } catch (err) {
       set({ 
