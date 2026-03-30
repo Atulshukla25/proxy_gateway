@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Layers, Globe, Clock, ChevronRight, Copy, CheckCircle2, AlertCircle } from "lucide-react";
 import useAliasStore from "../store/useAliasStore";
 
-const API = "http://127.0.0.1:8000";
+const API = "http://15.235.85.18:8003";
 export default function AliasList() {
   const [copiedId, setCopiedId] = useState(null);
 

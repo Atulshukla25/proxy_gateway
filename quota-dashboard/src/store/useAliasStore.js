@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import axios from 'axios';
 
-const API = "http://127.0.0.1:8000";
+const API = "http://15.235.85.18:8003";
 
 const useAliasStore = create((set, get) => ({
   aliases: [],
