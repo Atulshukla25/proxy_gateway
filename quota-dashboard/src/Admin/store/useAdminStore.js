@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import axios from 'axios';
 
-const API_BASE = "http://15.235.85.18:8003";
+const API_BASE = "http://127.0.0.1:8000";
 
 export const useAdminStore = create((set, get) => ({
   allAliases: [],
